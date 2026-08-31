@@ -1824,61 +1824,104 @@ switchPaintThumb (CompWindow		  *w,
 }
 
 static void
-switchPaintSelectionRect (SwitchScreen *ss,
-			  int          x,
-			  int          y,
-			  float        dx,
-			  float        dy,
-			  unsigned int opacity)
+switchPaintSelectionRect (CompScreen          *s,
+			  SwitchScreen        *ss,
+			  const CompTransform *transform,
+			  int                 rel_x,
+			  int                 rel_y,
+			  unsigned int        opacity,
+			  Bool                drawFill,
+			  Bool                drawBorder)
 {
-    int            i;
-    float          color[4], op;
+    int            bw;
     unsigned int   w, h;
+    unsigned short *bc, *fc;
+    CompTransform  wTransform;
 
     w = ss->previewWidth + ss->previewBorder;
     h = ss->previewHeight + ss->previewBorder;
 
     glEnable (GL_BLEND);
+    glBindTexture (GL_TEXTURE_2D, 0);
+    glDisable (GL_TEXTURE_2D);
+#ifdef GL_TEXTURE_RECTANGLE_NV
+    glBindTexture (GL_TEXTURE_RECTANGLE_NV, 0);
+    glDisable (GL_TEXTURE_RECTANGLE_NV);
+#endif
+#ifdef GL_TEXTURE_RECTANGLE_ARB
+    glBindTexture (GL_TEXTURE_RECTANGLE_ARB, 0);
+    glDisable (GL_TEXTURE_RECTANGLE_ARB);
+#endif
+    glDisable (GL_CULL_FACE);
 
-    if (dx > ss->xCount - 1)
-	op = 1.0 - MIN (1.0, dx - (ss->xCount - 1));
-    else if (dx + (dy * ss->xCount) > ss->nWindows - 1)
-	op = 1.0 - MIN (1.0, dx - (ss->nWindows - 1 - (dy * ss->xCount)));
-    else if (dx < 0.0)
-	op = 1.0 + MAX (-1.0, dx);
-    else
-	op = 1.0;
+    bc = staticswitcherGetPopupHighlightColor (s);
+    fc = staticswitcherGetPopupHighlightFillColor (s);
+    bw = staticswitcherGetPopupHighlightBorderWidth (s);
+    if (bw < 1)
+	bw = 1;
 
-    for (i = 0; i < 4; i++)
-	color[i] = (float)ss->fgColor[i] * opacity * op / 0xffffffff;
-
-    glColor4fv (color);
+    wTransform = *transform;
+    matrixTranslate (&wTransform, (float) rel_x, (float) rel_y, 0.0f);
     glPushMatrix ();
-    glTranslatef (x + ss->previewBorder / 2 + (dx * w),
-		  y + ss->previewBorder / 2 + (dy * h), 0.0f);
+    glLoadMatrixf (wTransform.m);
 
-    glBegin (GL_QUADS);
-    glVertex2i (-1, -1);
-    glVertex2i (-1, 1);
-    glVertex2i (w + 1, 1);
-    glVertex2i (w + 1, -1);
-    glVertex2i (-1, h - 1);
-    glVertex2i (-1, h + 1);
-    glVertex2i (w + 1, h + 1);
-    glVertex2i (w + 1, h - 1);
-    glVertex2i (-1, 1);
-    glVertex2i (-1, h - 1);
-    glVertex2i (1, h - 1);
-    glVertex2i (1, 1);
-    glVertex2i (w - 1, 1);
-    glVertex2i (w - 1, h - 1);
-    glVertex2i (w + 1, h - 1);
-    glVertex2i (w + 1, 1);
-    glEnd ();
+    /* 1. Optional background fill tile (if alpha > 0) */
+    if (drawFill && fc[3] > 0)
+    {
+	glColor4us ((unsigned int) fc[0] * fc[3] / 65535,
+		    (unsigned int) fc[1] * fc[3] / 65535,
+		    (unsigned int) fc[2] * fc[3] / 65535,
+		    fc[3]);
+	glRecti (0, 0, w, h);
+    }
+
+    /* 2. Crisp pixel-perfect border rectangle (ONLY the outline) */
+    if (drawBorder && bc[3] > 0)
+    {
+	glColor4us ((unsigned int) bc[0] * bc[3] / 65535,
+		    (unsigned int) bc[1] * bc[3] / 65535,
+		    (unsigned int) bc[2] * bc[3] / 65535,
+		    bc[3]);
+	/* Top bar */
+	glRecti (0, 0, w, bw);
+	/* Bottom bar */
+	glRecti (0, h - bw, w, h);
+	/* Left bar */
+	glRecti (0, bw, bw, h - bw);
+	/* Right bar */
+	glRecti (w - bw, bw, w, h - bw);
+    }
 
     glPopMatrix ();
     glColor4usv (defaultColor);
     glDisable (GL_BLEND);
+}
+
+static void
+switchPaintAllSelection (CompScreen          *s,
+			 SwitchScreen        *ss,
+			 CompWindow          *w,
+			 const CompTransform *transform,
+			 Bool                drawFill,
+			 Bool                drawBorder)
+{
+    int   offX, screen_x, screen_y, tile_w, tile_h;
+    float px, py, pos;
+
+    tile_w = ss->previewWidth + ss->previewBorder;
+    tile_h = ss->previewHeight + ss->previewBorder;
+
+    pos = fmod (ss->pos, ss->nWindows);
+    px  = fmod (pos, ss->xCount);
+    py  = floor (pos / ss->xCount);
+
+    offX = switchGetRowXOffset (s, ss, (int)py);
+
+    screen_x = w->attrib.x + offX + (int)(px * tile_w) + ss->previewBorder / 2;
+    screen_y = w->attrib.y + (int)(py * tile_h) + ss->previewBorder / 2;
+
+    switchPaintSelectionRect (s, ss, transform, screen_x, screen_y,
+			      w->lastPaint.opacity, drawFill, drawBorder);
 }
 
 static Bool
@@ -1895,8 +1938,7 @@ switchPaintWindow (CompWindow		   *w,
 
     if (w->id == ss->popupWindow)
     {
-	int            x, y, offX, i;
-	float          px, py, pos;
+	int x, y, i;
 
 	if (mask & PAINT_WINDOW_OCCLUSION_DETECTION_MASK)
 	    return FALSE;
@@ -1913,6 +1955,10 @@ switchPaintWindow (CompWindow		   *w,
 	glEnable (GL_SCISSOR_TEST);
 	glScissor (w->attrib.x, 0, w->width, w->screen->height);
 
+	/* 1. Paint background fill of selection first */
+	switchPaintAllSelection (s, ss, w, transform, TRUE, FALSE);
+
+	/* 2. Paint all window thumbnails */
 	for (i = 0; i < ss->nWindows; i++)
 	{
 	    switchGetWindowPosition (s, i, &x, &y);
@@ -1920,39 +1966,8 @@ switchPaintWindow (CompWindow		   *w,
 			      mask, x + w->attrib.x, y + w->attrib.y);
 	}
 
-	pos = fmod (ss->pos, ss->nWindows);
-	px  = fmod (pos, ss->xCount);
-	py  = floor (pos / ss->xCount);
-
-	offX = switchGetRowXOffset (s, ss, py);
-
-	if (pos > ss->nWindows - 1)
-	{
-	    px = fmod (pos - ss->nWindows, ss->xCount);
-	    switchPaintSelectionRect (ss, w->attrib.x, w->attrib.y, px, 0.0,
-				      w->lastPaint.opacity);
-
-	    px = fmod (pos, ss->xCount);
-	    switchPaintSelectionRect (ss, w->attrib.x + offX, w->attrib.y,
-				      px, py, w->lastPaint.opacity);
-	}
-	if (px > ss->xCount - 1)
-	{
-	    switchPaintSelectionRect (ss, w->attrib.x, w->attrib.y, px, py,
-				      w->lastPaint.opacity);
-
-	    py = fmod (py + 1, ceil ((double) ss->nWindows / ss->xCount));
-	    offX = switchGetRowXOffset (s, ss, py);
-
-	    switchPaintSelectionRect (ss, w->attrib.x + offX, w->attrib.y,
-				      px - ss->xCount, py,
-				      w->lastPaint.opacity);
-	}
-	else
-	{
-	    switchPaintSelectionRect (ss, w->attrib.x + offX, w->attrib.y,
-				      px, py, w->lastPaint.opacity);
-	}
+	/* 3. Paint crisp border on top of selection */
+	switchPaintAllSelection (s, ss, w, transform, FALSE, TRUE);
 	glDisable (GL_SCISSOR_TEST);
 	glPopAttrib ();
     }
